@@ -358,6 +358,87 @@ def _inject_audio(prompt, audio_name, mode="lipsync", start_frame=0, keep=True):
     return load
 
 
+# The second pass (job["refine"]): the finished latent made larger with ComfyUI's
+# own H3 latent upscaler, then a few light steps that redraw the fine detail.
+REFINE_UPSCALER = "minimax_h3_latent_upscaler_3d_conv_v1"
+
+
+def _add_second_pass(prompt, job, find_file, seed):
+    """job["refine"]: true (1.5x) or a scale over 1 up to 2; refine_steps (4) and
+    refine_denoise (0.3) are optional. Needs an explicit video_size ("WxH").
+
+    The generator and its guides are copied at the larger size, so the reference
+    photo is read with more detail and the lip-sync audio still guides the mouth.
+    The sound is still taken from the first pass (or the job's own audio)."""
+    want = job.get("refine")
+    if not want:
+        return None
+    scale = 1.5 if want is True else float(want)
+    if not 1.0 < scale <= 2.0:
+        raise ValueError(f"refine must be true or a scale over 1 up to 2, not {want!r}")
+    steps, denoise = int(job.get("refine_steps") or 4), float(job.get("refine_denoise") or 0.3)
+    if not (1 <= steps <= 20 and 0.0 < denoise <= 1.0):
+        raise ValueError("refine_steps must be 1-20 and refine_denoise over 0 up to 1")
+    m = re.match(r"(\d+)\s*x\s*(\d+)", str(job.get("video_size") or "").strip())
+    if not m:
+        raise ValueError("refine needs an explicit video_size, such as 768x1344")
+    width, height = (round(int(v) * scale / 32) * 32 for v in m.groups())
+
+    samplers = [nid for nid, n in prompt.items() if n.get("class_type") == "SamplerCustomAdvanced"]
+    if len(samplers) != 1:
+        raise ValueError(f"refine needs a workflow with one SamplerCustomAdvanced node, this one has {len(samplers)}")
+    first = samplers[0]
+    decoders = [n for n in prompt.values() if n.get("class_type") == "VAEDecode"
+                and (n["inputs"].get("samples") or [None])[0] == first]
+    if not decoders:
+        raise ValueError("refine: nothing decodes the sampler's video")
+    upscaler = find_file("latent_upscale_models", REFINE_UPSCALER)
+    if not upscaler:
+        raise RuntimeError(f"The second pass's model ({REFINE_UPSCALER}) is not on the volume")
+    guider = prompt[prompt[first]["inputs"]["guider"][0]]
+    if guider["class_type"] != "BasicGuider":
+        raise ValueError(f"refine works with a BasicGuider workflow, this one has {guider['class_type']}")
+
+    def add(stem, class_type, **inputs):
+        nid = _free_id(prompt, stem)
+        prompt[nid] = {"class_type": class_type, "inputs": inputs, "_meta": {"title": "Second pass"}}
+        return nid
+
+    # sampler <- guides (any number) <- generator: copied from the generator up
+    chain, nid = [], guider["inputs"]["conditioning"][0]
+    while prompt[nid]["class_type"] == "MiniMaxH3AddGuide":
+        chain.append(nid)
+        nid = prompt[nid]["inputs"]["positive"][0]
+    if prompt[nid]["class_type"] not in AUDIO_GENERATORS:
+        raise ValueError(f"refine: unexpected {prompt[nid]['class_type']} before the sampler")
+    gen = add("refine_generator", prompt[nid]["class_type"],
+              **{**prompt[nid]["inputs"], "width": width, "height": height})
+    cond = gen
+    for nid in reversed(chain):
+        cond = add("refine_guide", "MiniMaxH3AddGuide",
+                   **{**prompt[nid]["inputs"], "positive": [cond, 0], "latent": [gen, 1]})
+
+    model = guider["inputs"]["model"]
+    loader = add("refine_upscaler", "LatentUpscaleModelLoader", model_name=upscaler)
+    larger = add("refine_upscale", "MiniMaxH3LatentUpscaleWithModel",
+                 model=[loader, 0], samples=[first, 0], width=width, height=height)
+    second = add(
+        "refine_sampler", "SamplerCustomAdvanced",
+        noise=[add("refine_noise", "RandomNoise", noise_seed=(seed + 1) % 2**32), 0],
+        guider=[add("refine_guider", "BasicGuider", model=model, conditioning=[cond, 0]), 0],
+        sampler=[add("refine_method", "KSamplerSelect", sampler_name="res_multistep"), 0],
+        sigmas=[add("refine_sigmas", "BasicScheduler", model=model, scheduler="simple", steps=steps, denoise=denoise), 0],
+        latent_image=[larger, 0])
+    for n in decoders:
+        n["inputs"]["samples"] = [second, 0]
+    # H.265: the larger clip still fits in the job's reply
+    for n in prompt.values():
+        if n.get("class_type") == "VHS_VideoCombine" and n["inputs"].get("format") == "video/h264-mp4":
+            n["inputs"].update({"format": "video/h265-mp4", "pix_fmt": "yuv420p10le", "crf": 20})
+    print(f"[handler] second pass: {width}x{height}, {steps} steps at {denoise}", flush=True)
+    return second
+
+
 def _audio_support():
     """Whether this ComfyUI has the audio inputs the `audio` field uses (its
     /object_info), for the health action; None while ComfyUI isn't up."""
@@ -882,6 +963,7 @@ def _patch(prompt, job):
         for skey in ("seed", "noise_seed"):
             if isinstance(inp.get(skey), int) and not isinstance(inp.get(skey), bool):
                 inp[skey] = node_seed
+    _add_second_pass(prompt, job, _find_file, job_seed)
     # %date:fmt% tokens are resolved by the ComfyUI frontend only for widget
     # values — an API-format prompt reaches the nodes literally (VHS then saves
     # the raw token into the filename and /view 404s). Expand here with the

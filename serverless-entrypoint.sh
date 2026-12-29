@@ -43,6 +43,7 @@ runpod_volume:
   ultralytics_segm: ultralytics/segm
   sams: sams
   upscale_models: upscale_models
+  latent_upscale_models: latent_upscale_models
 YAML
 
     # sam_vit_b_01ec64.pth is a legacy-tar checkpoint — PyTorch >= 2.6 defaults

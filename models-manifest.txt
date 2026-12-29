@@ -29,3 +29,5 @@ tensorrt/upscaler	2xLexicaRRDBNet_fp16_1x3x256x256_2x3x512x512_2x3x2048x2048_10.
 # ── RelayVSR x2 video upscale (1-step DiT + Flash VAE) ──
 diffusion_models	relayvsr_x2_lightx2v_int8_convrot.safetensors	https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors
 vae	relayvsr_flash_vae_x2_fp32.safetensors	https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/vae/relayvsr_flash_vae_x2_fp32.safetensors
+# ── Second pass (job field refine): ComfyUI's H3 latent upscaler, 0.69 GB, Apache 2.0 ──
+latent_upscale_models	minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors	https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors
