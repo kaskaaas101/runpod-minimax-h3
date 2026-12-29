@@ -29,6 +29,7 @@ With "audio" and no "seconds", the video lasts as long as the audio.
 import asyncio
 import base64
 import glob
+import hashlib
 import io
 import json
 import math
@@ -49,6 +50,7 @@ import runpod
 
 COMFY_DIR = os.environ.get("COMFYUI_DIR", "/workspace/runpod-slim/ComfyUI")
 COMFY_URL = "http://127.0.0.1:8188"
+VOLUME_ROOT = Path("/runpod-volume")
 WORKFLOWS_DIR = Path(os.environ.get("WORKFLOWS_DIR", "/opt/workflows"))
 JOB_TIMEOUT_S = int(os.environ.get("JOB_TIMEOUT_S", "1800"))
 
@@ -627,15 +629,19 @@ def _patch(prompt, job):
                 inp["value"] = seconds if ct == "PrimitiveFloat" else math.ceil(seconds)
         if "lora_name" in inp:
             cur_lora = str(inp.get("lora_name", "")).lower()
-            if "realism" in cur_lora or "character_swap" in cur_lora:
+            if "realism" in cur_lora or "character_swap" in cur_lora \
+                    or ("cinematic" in cur_lora and (cfg is not None or job.get("lora"))):
                 # Style LoRA slot (Singularity recipe): job.lora =
-                # none | realism | char_swap. Disabled/missing → drop the
+                # none | realism | char_swap | cinematic, or part of a file
+                # name in models/loras. Disabled/missing → drop the
                 # node entirely below (ComfyUI validates lora_name even at
                 # strength 0), so mark it for removal.
                 sel = job.get("lora") or "none"
-                drop_lora = nid
-                if sel != "none":
-                    needle = {"realism": "realism", "char_swap": "character_swap",
+                if sel == "none":
+                    drop_lora = nid
+                else:
+                    # "realism-people": other realism LoRAs may be on the volume
+                    needle = {"realism": "realism-people", "char_swap": "character_swap",
                               "cinematic": "cinematic"}.get(sel, sel)
                     found = _find_file("loras", needle)
                     if not found:
@@ -1045,6 +1051,46 @@ def _collect_outputs(history_entry, prompt, job, inline_used):
     return out, texts
 
 
+def _save_lora(inputs):
+    """{"action": "save_lora", "name": "x.safetensors", "part": 0, "parts": 12, "offset": 0,
+    "sha256": "<of the whole file>", "data": "<base64>"}: puts a LoRA on the network
+    volume in parts (a job's input is capped at ~10 MB). Parts go in order; the file
+    appears in models/loras only when it is whole and its checksum is right."""
+    name = str(inputs.get("name") or "")
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,120}\.safetensors", name):
+        raise ValueError("save_lora: name must be a plain .safetensors file name")
+    part, parts = int(inputs["part"]), int(inputs["parts"])
+    want = str(inputs.get("sha256") or "").lower()
+    if not 0 <= part < parts or not re.fullmatch(r"[0-9a-f]{64}", want):
+        raise ValueError("save_lora: bad part number or sha256")
+    if not VOLUME_ROOT.is_dir():
+        raise RuntimeError("save_lora: no network volume on this endpoint")
+    folder = VOLUME_ROOT / "models" / "loras"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / name
+    if dest.exists():
+        if hashlib.sha256(dest.read_bytes()).hexdigest() == want:
+            return {"status": "saved", "name": name, "bytes": dest.stat().st_size}
+        raise RuntimeError(f"save_lora: another {name} is already on the volume")
+    tmp = folder / f".{want}.upload"
+    data = base64.b64decode(inputs["data"], validate=True)
+    size = int(inputs["offset"])
+    have = tmp.stat().st_size if tmp.exists() else 0
+    if size > have:
+        raise RuntimeError(f"save_lora: part {part} came before the part at byte {have}")
+    with open(tmp, "r+b" if tmp.exists() else "wb") as f:
+        f.seek(size)  # a part sent twice overwrites itself
+        f.write(data)
+        f.truncate()
+    if part < parts - 1:
+        return {"status": "partial", "name": name, "bytes": size + len(data)}
+    if hashlib.sha256(tmp.read_bytes()).hexdigest() != want:
+        tmp.unlink()
+        raise RuntimeError("save_lora: checksum mismatch, nothing saved; send it again")
+    os.replace(tmp, dest)
+    return {"status": "saved", "name": name, "bytes": dest.stat().st_size}
+
+
 async def handler(job):
     print(f"[handler] job {job.get('id')} received", flush=True)
     inputs = job.get("input") or {}
@@ -1060,6 +1106,8 @@ async def handler(job):
             # the `audio` field's nodes in this ComfyUI (null while it boots)
             "audio_support": await asyncio.to_thread(_audio_support),
         }
+    if inputs.get("action") == "save_lora":
+        return await asyncio.to_thread(_save_lora, inputs)
     # A bad audio fails now, not after waiting minutes for a cold ComfyUI boot.
     await asyncio.to_thread(_prepare_audio, inputs)
     # Any real workload needs ComfyUI — wait for the background boot first.

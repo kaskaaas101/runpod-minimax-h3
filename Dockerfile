@@ -72,6 +72,10 @@ ENV COMFYUI_DIR="/workspace/runpod-slim/ComfyUI" \
     JOB_TIMEOUT_S="1800" \
     VENV_SUFFIX="cu130"
 
+# Workflows are synced from ForgeHub at boot. Pinned to its commit of 2026-12-23:
+# the later ones need the ForgeEnhance node, which this image does not carry.
+ENV FORGEHUB_BRANCH="1ec87d5166a6485ccfdf801fa8d8106d063f4b50"
+
 # Base image carries ENTRYPOINT ["/start.sh"] (pod mode) — a bare CMD would be
 # passed to it as args and the runpod handler would never start. Override the
 # entrypoint so the container runs the serverless handler directly.
